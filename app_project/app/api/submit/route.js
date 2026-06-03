@@ -4,13 +4,18 @@ export const runtime = "nodejs";
 
 export async function POST(req) {
   try {
-    const { slug, answers, transcript_md } = await req.json();
+    const { slug, answers, transcript_md, generated_outputs } = await req.json();
     if (!slug || !answers) {
       return Response.json({ error: "missing slug or answers" }, { status: 400 });
     }
     const rows = await sql`
-      insert into submissions (client_slug, answers, transcript_md)
-      values (${slug}, ${sql.json(answers)}, ${transcript_md || null})
+      insert into submissions (client_slug, answers, transcript_md, generated_outputs)
+      values (
+        ${slug},
+        ${sql.json(answers)},
+        ${transcript_md || null},
+        ${generated_outputs ? sql.json(generated_outputs) : null}
+      )
       returning id
     `;
     return Response.json({ ok: true, id: rows[0].id });

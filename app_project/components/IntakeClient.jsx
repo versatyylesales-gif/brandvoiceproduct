@@ -67,6 +67,12 @@ const STYLES = `
 .cl-tphase { color: var(--accent); text-transform: uppercase; letter-spacing: 0.28em; font-size: 11px; margin: 22px 0 10px; }
 .cl-tq { font-family: var(--display-font); font-size: 18px; color: var(--cream); opacity: 0.85; }
 .cl-ta { font-size: 16px; color: var(--cream); margin: 6px 0 4px; line-height: 1.55; }
+.cl-tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+.cl-tab { font-family: var(--body-font); font-size: 14px; letter-spacing: 0.05em; padding: 8px 18px; border-radius: 40px; cursor: pointer; transition: all .2s ease; background: transparent; color: var(--muted); border: 1px solid var(--line); }
+.cl-tab:hover { color: var(--cream); border-color: var(--accent); }
+.cl-tab.active { color: var(--accent); border-color: var(--accent); }
+.cl-output { margin-top: 0; padding: 20px 22px; border-left: 2px solid var(--accent); background: rgba(255,255,255,0.04); border-radius: 0 4px 4px 0; max-height: 480px; overflow-y: auto; }
+.cl-output pre { font-family: var(--body-font); font-size: 16px; line-height: 1.65; color: var(--cream); white-space: pre-wrap; word-break: break-word; margin: 0; }
 `;
 
 export default function IntakeClient({ config, slug }) {
@@ -101,9 +107,11 @@ export default function IntakeClient({ config, slug }) {
   const [followUp, setFollowUp] = useState(null);
   const [followedUp, setFollowedUp] = useState({});
   const [thinking, setThinking] = useState(false);
-  const [voiceRead, setVoiceRead] = useState("");
-  const [reading, setReading] = useState(false);
   const [saveState, setSaveState] = useState("idle"); // idle | saving | saved | error
+  const [outputs, setOutputs] = useState(null);       // { brandVoice, creativeBrief, actionPlan }
+  const [generating, setGenerating] = useState(false);
+  const [genError, setGenError] = useState(false);
+  const [activeTab, setActiveTab] = useState("brandVoice");
 
   const recRef = useRef(null);
   const baseRef = useRef("");
@@ -181,19 +189,45 @@ export default function IntakeClient({ config, slug }) {
     return md;
   }, [answers, BRAND.firm, PHASES]);
 
-  const saveSubmission = useCallback(async () => {
+  const saveSubmission = useCallback(async (generatedOutputs) => {
     setSaveState("saving");
     try {
       const r = await fetch("/api/submit", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ slug, answers, transcript_md: buildMarkdown() }),
+        body: JSON.stringify({
+          slug,
+          answers,
+          transcript_md: buildMarkdown(),
+          generated_outputs: generatedOutputs || null,
+        }),
       });
       const data = await r.json();
       setSaveState(data.ok ? "saved" : "error");
     } catch (_) { setSaveState("error"); }
   }, [slug, answers, buildMarkdown]);
 
-  const goComplete = () => { setScreen("complete"); saveSubmission(); };
+  const goComplete = useCallback(async () => {
+    setScreen("complete");
+    setGenerating(true);
+    setGenError(false);
+    let generatedOutputs = null;
+    try {
+      const r = await fetch("/api/generate", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ slug, transcript: buildMarkdown() }),
+      });
+      const data = await r.json();
+      if (data.error) throw new Error(data.error);
+      generatedOutputs = data;
+      setOutputs(data);
+      setActiveTab("brandVoice");
+    } catch (_) {
+      setGenError(true);
+    } finally {
+      setGenerating(false);
+    }
+    saveSubmission(generatedOutputs);
+  }, [slug, buildMarkdown, saveSubmission]);
 
   const advance = () => {
     setFollowUp(null); stopListening();
@@ -224,18 +258,14 @@ export default function IntakeClient({ config, slug }) {
   };
   const copyMd = async () => { try { await navigator.clipboard.writeText(buildMarkdown()); } catch (_) {} };
 
-  const generateVoiceRead = async () => {
-    setReading(true); setVoiceRead("");
-    try {
-      const r = await fetch("/api/claude", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mode: "voiceread", slug, transcript: buildMarkdown() }),
-      });
-      const data = await r.json();
-      setVoiceRead(data.text || "Couldn't read the voice this time — your transcript is still saved.");
-    } catch (_) {
-      setVoiceRead("The voice read needs a live connection and it didn't go through. Your transcript is still saved.");
-    } finally { setReading(false); }
+  const downloadReport = () => {
+    if (!outputs) return;
+    const content = `# ${BRAND.firm} — Onboarding Report\n\n## Brand Voice Document\n\n${outputs.brandVoice}\n\n---\n\n## Creative Brief\n\n${outputs.creativeBrief}\n\n---\n\n## Content Goals & Action Plan\n\n${outputs.actionPlan}\n\n---\n\n## Interview Transcript\n\n${buildMarkdown()}`;
+    const blob = new Blob([content], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${slug}-onboarding-report.md`;
+    document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
   };
 
   return (
@@ -334,23 +364,52 @@ export default function IntakeClient({ config, slug }) {
                 {saveState === "error" && "Couldn't reach the database — please download your transcript so nothing is lost."}
               </p>
 
-              <div className="cl-actions" style={{ flexWrap: "wrap", justifyContent: "flex-start", gap: 12 }}>
-                <button className="cl-btn cl-btn-primary" onClick={downloadMd}>Download transcript</button>
-                <button className="cl-btn cl-btn-ghost" onClick={copyMd}>Copy</button>
-                {aiOn && (
-                  <button className="cl-btn cl-btn-ghost" onClick={generateVoiceRead} disabled={reading}>
-                    {reading ? "Reading…" : "Preview my voice read"}
-                  </button>
+              {/* Three output tabs */}
+              <div style={{ marginTop: 28 }}>
+                {generating && (
+                  <div className="cl-thinking"><span className="cl-dot" /> building your brand voice documents…</div>
+                )}
+
+                {!generating && genError && (
+                  <div className="cl-followup" style={{ marginTop: 0 }}>
+                    <div className="who">generation unavailable</div>
+                    <div className="msg" style={{ fontFamily: "var(--body-font)", fontSize: 16, lineHeight: 1.65 }}>
+                      Couldn't generate outputs — your transcript is saved below. Download it and run it through the Brand Voice Architect.
+                    </div>
+                  </div>
+                )}
+
+                {!generating && outputs && (
+                  <>
+                    <div className="cl-tabs">
+                      {[
+                        { key: "brandVoice", label: "Brand Voice" },
+                        { key: "creativeBrief", label: "Creative Brief" },
+                        { key: "actionPlan", label: "Action Plan" },
+                      ].map(({ key, label }) => (
+                        <button
+                          key={key}
+                          className={`cl-tab${activeTab === key ? " active" : ""}`}
+                          onClick={() => setActiveTab(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="cl-output">
+                      <pre>{outputs[activeTab]}</pre>
+                    </div>
+                  </>
                 )}
               </div>
 
-              {reading && <div className="cl-thinking"><span className="cl-dot" /> naming what's already there…</div>}
-              {voiceRead && (
-                <div className="cl-followup" style={{ marginTop: 24 }}>
-                  <div className="who">first-pass voice read</div>
-                  <div className="msg" style={{ fontFamily: "var(--body-font)", fontSize: 16, lineHeight: 1.65, whiteSpace: "pre-wrap" }}>{voiceRead}</div>
-                </div>
-              )}
+              <div className="cl-actions" style={{ flexWrap: "wrap", justifyContent: "flex-start", gap: 12, marginTop: 24 }}>
+                <button className="cl-btn cl-btn-primary" onClick={downloadMd}>Download transcript</button>
+                <button className="cl-btn cl-btn-ghost" onClick={copyMd}>Copy</button>
+                {outputs && (
+                  <button className="cl-btn cl-btn-ghost" onClick={downloadReport}>Download full report</button>
+                )}
+              </div>
 
               <div className="cl-transcript">
                 {PHASES.map((p, pi) => (
